@@ -41,7 +41,10 @@ import threading
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-Base.metadata.create_all(bind=engine)
+try:
+    Base.metadata.create_all(bind=engine)
+except Exception as exc:
+    print(f"[codered] Database init warning: {exc}", file=sys.stderr)
 
 FRONTEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
 
@@ -2138,3 +2141,6 @@ atexit.register(lambda: scheduler.shutdown())
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8000, debug=False)
+
+# cPanel / Passenger WSGI entrypoint
+application = app

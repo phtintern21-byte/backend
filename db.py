@@ -1,3 +1,4 @@
+import os
 from urllib.parse import quote_plus
 
 from sqlalchemy import create_engine
@@ -6,18 +7,40 @@ from sqlalchemy.orm import sessionmaker
 
 from config import get_env
 
-MYSQL_USER = get_env("MYSQL_USER")
-MYSQL_PASSWORD = get_env("MYSQL_PASSWORD")
-# Strip accidental leading "@" from host (common when copying user:pass@host)
-MYSQL_HOST = get_env("MYSQL_HOST", "localhost").lstrip("@").strip()
-MYSQL_PORT = int(get_env("MYSQL_PORT", "3306"))
-MYSQL_DB = get_env("MYSQL_DB")
 
-# URL-encode user/password so special chars (@, :, /, #, etc.) do not break the DSN
-DATABASE_URL = (
-    f"mysql+pymysql://{quote_plus(MYSQL_USER)}:{quote_plus(MYSQL_PASSWORD)}"
-    f"@{MYSQL_HOST}:{MYSQL_PORT}/{MYSQL_DB}"
-)
+def _normalize_mysql_host(host: str) -> str:
+    """Strip common copy/paste mistakes from cloud DB host values."""
+    host = host.strip()
+    if host.startswith("@"):
+        host = host[1:]
+    # user:pass@host pasted into MYSQL_HOST
+    if "@" in host:
+        host = host.rsplit("@", 1)[-1]
+    if "/" in host:
+        host = host.split("/", 1)[0]
+    if ":" in host and host.count(":") == 1:
+        host = host.rsplit(":", 1)[0]
+    return host.strip()
+
+
+def _build_database_url() -> str:
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if database_url:
+        return database_url
+
+    mysql_user = get_env("MYSQL_USER")
+    mysql_password = get_env("MYSQL_PASSWORD")
+    mysql_host = _normalize_mysql_host(get_env("MYSQL_HOST", "localhost"))
+    mysql_port = int(get_env("MYSQL_PORT", "3306").split()[0])
+    mysql_db = get_env("MYSQL_DB").split()[0]
+
+    return (
+        f"mysql+pymysql://{quote_plus(mysql_user)}:{quote_plus(mysql_password)}"
+        f"@{mysql_host}:{mysql_port}/{mysql_db}"
+    )
+
+
+DATABASE_URL = _build_database_url()
 
 # Create SQLAlchemy engine
 engine = create_engine(
