@@ -46,7 +46,15 @@ try:
 except Exception as exc:
     print(f"[codered] Database init warning: {exc}", file=sys.stderr)
 
-FRONTEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
+_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+_FRONTEND_CANDIDATES = (
+    os.path.join(_BACKEND_DIR, "frontend"),
+    os.path.abspath(os.path.join(_BACKEND_DIR, "..", "frontend")),
+)
+FRONTEND_DIR = next(
+    (path for path in _FRONTEND_CANDIDATES if os.path.isdir(path)),
+    _FRONTEND_CANDIDATES[0],
+)
 
 app = Flask(__name__, static_folder=None)
 api_bp = Blueprint("api", __name__)
@@ -592,6 +600,11 @@ def get_system_metrics():
 
 
 # ── API routes ─────────────────────────────────────────────────────────
+
+@api_bp.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok", "service": "codered-api"})
+
 
 @api_bp.route("/register", methods=["POST"])
 @with_db
