@@ -127,6 +127,14 @@ def evaluate_donor_eligibility(
     blocking, deferral = _classify_conditions(conditions)
 
     age = calculate_age(date_of_birth, today)
+    if age is None:
+        return EligibilityResult(
+            eligible=False,
+            status="profile_incomplete",
+            message="Add your date of birth in Edit Profile to check eligibility",
+            reasons=["Date of birth is required for eligibility"],
+        )
+
     if age is not None and age < MIN_DONOR_AGE:
         return EligibilityResult(
             eligible=False,

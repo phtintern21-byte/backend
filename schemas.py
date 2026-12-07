@@ -8,8 +8,8 @@ class RegisterRequest(BaseModel):
     phone_number: str
     password: str
     blood_type: str
-    date_of_birth: date
-    gender: str
+    date_of_birth: Optional[date] = None
+    gender: Optional[str] = None
     address: Optional[str] = None
     city: Optional[str] = None
     state: Optional[str] = None
@@ -26,6 +26,18 @@ class LoginRequest(BaseModel):
     email: str
     password: str
 
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+class VerifyResetCodeRequest(BaseModel):
+    email: EmailStr
+    otp: str
+
+class ResetPasswordRequest(BaseModel):
+    email: EmailStr
+    otp: str
+    new_password: str
+
 class UserBase(BaseModel):
     email: EmailStr
     full_name: str
@@ -37,8 +49,8 @@ class UserResponse(UserBase):
     id: int
     phone_number: str
     blood_type: str
-    date_of_birth: date
-    gender: str
+    date_of_birth: Optional[date] = None
+    gender: Optional[str] = None
     address: Optional[str] = None
     city: Optional[str] = None
     state: Optional[str] = None
@@ -50,6 +62,9 @@ class UserResponse(UserBase):
     is_blood_bank: bool = False
     last_donated: Optional[date] = None
     created_at: Optional[datetime] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    location_updated_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -63,6 +78,7 @@ class UpdateProfileRequest(BaseModel):
     state: Optional[str] = None
     postal_code: Optional[str] = None
     gender: Optional[str] = None
+    date_of_birth: Optional[date] = None
     health_conditions: Optional[List[str]] = None
 
 class BloodUnitResponse(BaseModel):
@@ -190,20 +206,29 @@ class DonorSearchResult(BaseModel):
     phone_number: str
     blood_type: str
     city: Optional[str] = None
+    state: Optional[str] = None
     address: Optional[str] = None
+    postal_code: Optional[str] = None
     last_donated: Optional[date] = None
     created_at: Optional[datetime] = None
     distance_km: Optional[float] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
     location_updated_at: Optional[datetime] = None
+    is_live_location: Optional[bool] = False
+    location: Optional[str] = None
+    location_type: Optional[str] = None
+    area: Optional[str] = None
 
     class Config:
         from_attributes = True
 
 
 class LocationUpdateRequest(BaseModel):
-    latitude: float
-    longitude: float
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
     accuracy_m: Optional[float] = None
+    active: Optional[bool] = True
 
 
 class NearbyUsersRequest(BaseModel):
@@ -373,6 +398,8 @@ class DonationResponse(BaseModel):
     recorded_by_id: Optional[int] = None
     created_at: Optional[datetime] = None
     donor_name: Optional[str] = None
+    certificate_id: Optional[str] = None
+    is_verified: Optional[bool] = None
 
     class Config:
         from_attributes = True
@@ -420,3 +447,21 @@ class BloodDriveCollaborationResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class OutreachCampaignCreate(BaseModel):
+    title: str
+    campaign_type: str = "general_update"
+    target_audience: str = "registered_donors"
+    filter_blood_type: Optional[str] = "all"
+    filter_location: Optional[str] = "all"
+    subject: str
+    message_body: str
+    action_url: Optional[str] = None
+    scheduled_at: Optional[str] = None
+    unregistered_contacts: Optional[str] = None
+
+
+class OutreachOptOutCreate(BaseModel):
+    email: str
+    reason: Optional[str] = None

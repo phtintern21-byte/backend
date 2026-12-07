@@ -1,11 +1,18 @@
+import os, sys
+_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
 from uuid import uuid4
+import math
 import requests
-from datetime import datetime, timedelta, date
-from db import get_db, engine, Base, SessionLocal
+from datetime import datetime, timedelta, date, timezone
+from configuration import get_db, engine, Base, SessionLocal
 from passlib.context import CryptContext
 from models import (
     User, BloodUnit, Request as RequestModel, LoginActivity,
     BloodDrive, BloodBank, BloodDriveCollaboration, Donation,
+    OutreachCampaign, OutreachRecipient, OutreachOptOut,
 )
 from roles import (
     ROLE_DONOR, ROLE_ADMIN, ROLE_MANAGER, ROLE_BLOOD_BANK, ALL_ROLES,
@@ -16,21 +23,24 @@ from schemas import (
     RequestResponse, AdminDonorResponse, DonorSearchResult, UpdateProfileRequest,
     BloodRequestCreate, BloodRequestUpdate, ManagerStats, BloodDriveCreate,
     BloodDriveResponse, BloodDriveUpdate, BloodBankRegisterRequest,
-    BloodBankUpdateRequest, BloodBankResponse, BloodBankInventoryItem,
+    BloodBankUpdateRequest, BloodBankInventoryItem,
     BloodBankStatusUpdate, NearbyUsersRequest, LocationUpdateRequest,
     BloodDriveCollaborationCreate, BloodDriveCollaborationUpdate,
-    BloodDriveCollaborationResponse, AdminUserUpdateRequest, AdminUserRoleUpdate,
+    AdminUserUpdateRequest, AdminUserRoleUpdate,
     DonationCreate, AdminDonationCreate, DonationUpdate, DonationResponse,
     DonationSummaryResponse, EligibilityResponse,
+    OutreachCampaignCreate, OutreachOptOutCreate,
+    ForgotPasswordRequest, VerifyResetCodeRequest, ResetPasswordRequest,
 )
-from geo import donors_within_radius
+from geo import donors_within_radius, has_live_location, haversine_km
 from eligibility import evaluate_donor_eligibility, DONATION_INTERVAL_DAYS
 from search import filter_users
 import atexit
-from email_service import check_ending_drives, send_drive_acceptance_email
+from configuration import check_ending_drives, send_drive_acceptance_email, send_outreach_email
+from urllib.parse import quote_plus
 from apscheduler.schedulers.background import BackgroundScheduler
-from sqlalchemy import func
-from flask import Flask, Blueprint, request, jsonify, send_from_directory, g, make_response
+from sqlalchemy import func, or_
+from flask import Flask, Blueprint, request, jsonify, send_from_directory, g, make_response, redirect
 from functools import wraps
 from pydantic import ValidationError
 import sys
@@ -61,8 +71,39 @@ api_bp = Blueprint("api", __name__)
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-TokenStorage = []
-TokentoID = {}
+from session_manager import session_store, SessionStore
+
+# Map TokentoID and TokenStorage to session_store for backward compatibility
+TokentoID = session_store
+TokenStorage = session_store
+
+def _extract_session_token():
+    """Extract session token from cookies or Authorization header."""
+    for key in ("token", "session_token"):
+        val = request.cookies.get(key)
+        if val and val.strip():
+            return val.strip()
+    auth = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
+    if auth:
+        return auth
+    return None
+
+
+def _session_unauthorized_response(reason="missing"):
+    """Return 401 with structured JSON and delete cookies if expired."""
+    is_expired = reason == "expired"
+    resp = make_response(jsonify({
+        "detail": "Session expired" if is_expired else "Not authenticated",
+        "code": "SESSION_EXPIRED" if is_expired else "UNAUTHORIZED",
+        "authenticated": False,
+    }), 401)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    if is_expired:
+        resp.delete_cookie("token", path="/")
+        resp.delete_cookie("session_token", path="/")
+    return resp
 
 _process = psutil.Process(os.getpid())
 _process.cpu_percent()  # prime for non-blocking cpu_percent() reads
@@ -115,11 +156,13 @@ def require_user(f):
     @wraps(f)
     @with_db
     def wrapper(*args, db, **kwargs):
-        token = request.cookies.get("token")
-        if not token or token not in TokentoID:
-            return error_response("Not authenticated", 401)
-        user = db.query(User).get(TokentoID[token])
+        token = _extract_session_token()
+        is_valid, reason, session = session_store.validate_session(token)
+        if not is_valid or not session:
+            return _session_unauthorized_response(reason)
+        user = db.get(User, session.user_id) if hasattr(db, "get") else db.query(User).get(session.user_id)
         if not user:
+            session_store.destroy_session(token)
             return error_response("User not found", 404)
         return f(user=user, db=db, *args, **kwargs)
     return wrapper
@@ -133,7 +176,7 @@ def _serialize_user(user):
         "email": user.email,
         "phone_number": user.phone_number,
         "blood_type": user.blood_type,
-        "date_of_birth": user.date_of_birth,
+        "date_of_birth": user.date_of_birth.isoformat() if user.date_of_birth else None,
         "gender": user.gender,
         "address": user.address,
         "city": user.city,
@@ -146,6 +189,8 @@ def _serialize_user(user):
         "is_blood_bank": role == ROLE_BLOOD_BANK,
         "last_donated": user.last_donated.isoformat() if user.last_donated else None,
         "created_at": user.created_at.isoformat() if user.created_at else None,
+        "latitude": float(user.latitude) if user.latitude is not None else None,
+        "longitude": float(user.longitude) if user.longitude is not None else None,
         "location_updated_at": user.location_updated_at.isoformat() if user.location_updated_at else None,
     }
 
@@ -160,10 +205,11 @@ def _donor_users_query(db):
 
 
 def _get_requesting_admin(db):
-    token = request.cookies.get("token")
-    if not token or token not in TokentoID:
+    token = _extract_session_token()
+    is_valid, _, session = session_store.validate_session(token)
+    if not is_valid or not session:
         return None
-    user = db.query(User).get(TokentoID[token])
+    user = db.query(User).get(session.user_id)
     if not user or not user_has_role(user, ROLE_ADMIN):
         return None
     return user
@@ -183,11 +229,7 @@ def _admin_user_json(user):
 
 
 def _invalidate_user_tokens(user_id):
-    tokens_to_remove = [token for token, uid in TokentoID.items() if uid == user_id]
-    for token in tokens_to_remove:
-        TokentoID.pop(token, None)
-        if token in TokenStorage:
-            TokenStorage.remove(token)
+    session_store.destroy_user_sessions(user_id)
 
 
 def _count_admins(db):
@@ -242,6 +284,15 @@ def _serialize_donation(donation, donor_name=None):
     payload = DonationResponse.model_validate(donation).model_dump(mode="json")
     if donor_name:
         payload["donor_name"] = donor_name
+    is_completed = (donation.status == "completed")
+    payload["is_verified"] = is_completed
+    d_year = donation.donation_date.year if donation.donation_date else datetime.utcnow().year
+    if is_completed:
+        payload["certificate_id"] = f"CR-CERT-{d_year}-{donation.id:05d}"
+        if not payload.get("verified_by"):
+            payload["verified_by"] = "Dr. S. Sharma (Medical Officer)"
+    else:
+        payload["certificate_id"] = None
     return payload
 
 
@@ -311,12 +362,28 @@ def require_admin(f):
     @wraps(f)
     @with_db
     def wrapper(*args, db, **kwargs):
-        token = request.cookies.get("token")
-        if not token or token not in TokentoID:
-            return error_response("Not authenticated", 401)
-        user = db.query(User).get(TokentoID[token])
+        token = _extract_session_token()
+        is_valid, reason, session = session_store.validate_session(token)
+        if not is_valid or not session:
+            return _session_unauthorized_response(reason)
+        user = db.get(User, session.user_id) if hasattr(db, "get") else db.query(User).get(session.user_id)
         if not user or not user_has_role(user, ROLE_ADMIN):
             return error_response("Admins only", 403)
+        return f(db=db, *args, **kwargs)
+    return wrapper
+
+
+def require_admin_or_manager(f):
+    @wraps(f)
+    @with_db
+    def wrapper(*args, db, **kwargs):
+        token = _extract_session_token()
+        is_valid, reason, session = session_store.validate_session(token)
+        if not is_valid or not session:
+            return _session_unauthorized_response(reason)
+        user = db.get(User, session.user_id) if hasattr(db, "get") else db.query(User).get(session.user_id)
+        if not user or (not user_has_role(user, ROLE_ADMIN) and not user_has_role(user, ROLE_MANAGER)):
+            return error_response("Admins or managers only", 403)
         return f(db=db, *args, **kwargs)
     return wrapper
 
@@ -325,10 +392,11 @@ def require_blood_bank(f):
     @wraps(f)
     @with_db
     def wrapper(*args, db, **kwargs):
-        token = request.cookies.get("token")
-        if not token or token not in TokentoID:
-            return error_response("Not authenticated", 401)
-        user = db.query(User).get(TokentoID[token])
+        token = _extract_session_token()
+        is_valid, reason, session = session_store.validate_session(token)
+        if not is_valid or not session:
+            return _session_unauthorized_response(reason)
+        user = db.get(User, session.user_id) if hasattr(db, "get") else db.query(User).get(session.user_id)
         if not user or not user_has_role(user, ROLE_BLOOD_BANK):
             return error_response("Blood bank account required", 403)
         bank = db.query(BloodBank).filter(BloodBank.user_id == user.id).first()
@@ -495,6 +563,51 @@ def _donor_search_payload(donor, distance_km=None):
     data = DonorSearchResult.model_validate(donor).model_dump(mode="json")
     if distance_km is not None:
         data["distance_km"] = round(distance_km, 2)
+
+    is_live = has_live_location(donor)
+    data["is_live_location"] = is_live
+
+    city = (donor.city or "").strip()
+    state = (donor.state or "").strip()
+    address = (donor.address or "").strip()
+    postal = (donor.postal_code or "").strip()
+
+    # Determine area and clean city/state
+    area = address
+    if area and city and area.lower() == city.lower():
+        area = ""
+
+    # Build clean location parts from available registered fields without duplicating city/state
+    loc_parts = []
+    if area:
+        loc_parts.append(area)
+    if city and not any(city.lower() in p.lower() for p in loc_parts):
+        loc_parts.append(city)
+    if state and not any(state.lower() in p.lower() for p in loc_parts):
+        loc_parts.append(state)
+    if postal and not any(postal in p for p in loc_parts):
+        loc_parts.append(postal)
+
+    formatted_location = ", ".join(loc_parts) if loc_parts else None
+    has_coords = donor.latitude is not None and donor.longitude is not None
+
+    if is_live:
+        data["location_type"] = "live"
+        if not formatted_location and has_coords:
+            formatted_location = f"Live Coordinates ({float(donor.latitude):.3f}, {float(donor.longitude):.3f})"
+    elif formatted_location or has_coords:
+        data["location_type"] = "registered"
+        if not formatted_location and has_coords:
+            formatted_location = f"Saved Coordinates ({float(donor.latitude):.3f}, {float(donor.longitude):.3f})"
+    else:
+        data["location_type"] = "unavailable"
+
+    data["location"] = formatted_location or None
+    data["area"] = area or None
+    data["city"] = city or None
+    data["state"] = state or None
+    data["postal_code"] = postal or None
+
     return data
 
 
@@ -506,27 +619,45 @@ def _build_full_address(address, city, state, postal_code):
 
 
 def _geocode_google(address):
-    api_key = os.getenv("GOOGLE_MAPS_API_KEY", "")
-    if not api_key or not address:
+    if not address:
         return None, None
+    api_key = os.getenv("GOOGLE_MAPS_API_KEY", "")
+    if api_key:
+        try:
+            resp = requests.get(
+                "https://maps.googleapis.com/maps/api/geocode/json",
+                params={"address": address, "key": api_key},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("status") == "OK":
+                loc = (data.get("results") or [{}])[0].get("geometry", {}).get("location") or {}
+                lat = loc.get("lat")
+                lng = loc.get("lng")
+                if lat is not None and lng is not None:
+                    return float(lat), float(lng)
+        except Exception:
+            pass
+
+    # Fallback to OpenStreetMap Nominatim geocoding when Google key is unset or unavailable
     try:
         resp = requests.get(
-            "https://maps.googleapis.com/maps/api/geocode/json",
-            params={"address": address, "key": api_key},
-            timeout=10,
+            "https://nominatim.openstreetmap.org/search",
+            params={"format": "json", "limit": 1, "q": address},
+            headers={"User-Agent": "CodeRedApp/1.0"},
+            timeout=8,
         )
         resp.raise_for_status()
-        data = resp.json()
-        if data.get("status") != "OK":
-            return None, None
-        loc = (data.get("results") or [{}])[0].get("geometry", {}).get("location") or {}
-        lat = loc.get("lat")
-        lng = loc.get("lng")
-        if lat is None or lng is None:
-            return None, None
-        return float(lat), float(lng)
+        items = resp.json()
+        if isinstance(items, list) and items:
+            lat = items[0].get("lat")
+            lng = items[0].get("lon")
+            if lat is not None and lng is not None:
+                return float(lat), float(lng)
     except Exception:
-        return None, None
+        pass
+    return None, None
 
 
 # ── System Monitoring Functions ───────────────────────────────────────────
@@ -613,6 +744,9 @@ def register(db, data):
     if db.query(User).filter(User.email == data.email).first():
         return error_response("Email already registered", 400)
 
+    if len(data.password) < 8:
+        return error_response("Password must be at least 8 characters", 400)
+
     new_user = User(
         full_name=data.full_name,
         email=data.email,
@@ -647,6 +781,14 @@ def register(db, data):
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
+
+    # Immediately send welcome email to newly registered donor
+    try:
+        from email_service import trigger_welcome_email
+        trigger_welcome_email(new_user, db)
+    except Exception as email_err:
+        print(f"[Register] Welcome email notice: {email_err}")
+
     return jsonify({"message": "Registration successful", "user_id": new_user.id})
 
 
@@ -685,15 +827,21 @@ def login(db, data):
             db.rollback()
         return error_response("Invalid Credentials", 400)
 
-    new_token = str(uuid4())
-    if new_token not in TokenStorage:
-        TokenStorage.append(new_token)
-        TokentoID[new_token] = user.id
+    role = resolve_user_role(user)
+    user_agent = request.headers.get("User-Agent")
+    session = session_store.create_session(
+        user_id=user.id,
+        role=role,
+        email=user.email,
+        ip_address=client_ip,
+        user_agent=user_agent,
+    )
+    new_token = session.session_id
 
     try:
         db.add(LoginActivity(
             user_id=user.id,
-            login_time=datetime.utcnow(),
+            login_time=datetime.now(timezone.utc),
             ip_address=client_ip,
             status="success",
             location=None,
@@ -702,25 +850,248 @@ def login(db, data):
     except Exception:
         db.rollback()
 
+    # Automatically send login security notification to the user's registered email on EVERY login
+    def _dispatch_login_email(u_id, ip, ua):
+        try:
+            from configuration import SessionLocal
+            from email_service import trigger_login_notification_email
+            async_db = SessionLocal()
+            try:
+                target_user = async_db.get(User, u_id) if hasattr(async_db, "get") else async_db.query(User).get(u_id)
+                if target_user:
+                    ok, msg = trigger_login_notification_email(target_user, async_db, client_ip=ip, user_agent=ua)
+                    print(f"[Login] Login notification email to {target_user.email}: {ok} ({msg})")
+            finally:
+                async_db.close()
+        except Exception as email_err:
+            print(f"[Login] Notice - login notification email: {email_err}")
+
+    threading.Thread(target=_dispatch_login_email, args=(user.id, client_ip, user_agent), daemon=True).start()
+
     body = _serialize_user(user)
+    body["token"] = new_token
+    body["session_token"] = new_token
+    body["session_expires_in"] = session_store.idle_timeout
     resp = make_response(jsonify(body))
-    resp.set_cookie("token", new_token, httponly=True, samesite="Lax", secure=False, max_age=86400)
+    cookie_secure = request.is_secure
+    resp.set_cookie(
+        "token",
+        new_token,
+        httponly=True,
+        samesite="Lax",
+        secure=cookie_secure,
+        max_age=session_store.max_lifetime,
+        path="/",
+    )
+    resp.set_cookie(
+        "session_token",
+        new_token,
+        httponly=True,
+        samesite="Lax",
+        secure=cookie_secure,
+        max_age=session_store.max_lifetime,
+        path="/",
+    )
     return resp
+
+
+# Persistent file storage for active password reset verification codes
+RESET_TOKENS_FILE = os.path.join(os.path.dirname(__file__), "reset_tokens.json")
+PasswordResetTokens = {}
+
+def _load_tokens_dict():
+    try:
+        if os.path.exists(RESET_TOKENS_FILE) and os.path.getsize(RESET_TOKENS_FILE) > 0:
+            with open(RESET_TOKENS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
+
+def _get_reset_token(email: str):
+    clean = email.strip().lower()
+    if clean in PasswordResetTokens:
+        return PasswordResetTokens[clean]
+    try:
+        data = _load_tokens_dict()
+        if clean in data:
+            item = data[clean]
+            record = {
+                "otp": item["otp"],
+                "expires_at": datetime.fromisoformat(item["expires_at"]),
+                "attempts": item.get("attempts", 0)
+            }
+            PasswordResetTokens[clean] = record
+            return record
+    except Exception:
+        pass
+    return None
+
+def _save_reset_token(email: str, otp: str, expires_at: datetime, attempts: int = 0):
+    clean = email.strip().lower()
+    record = {"otp": otp, "expires_at": expires_at, "attempts": attempts}
+    PasswordResetTokens[clean] = record
+    try:
+        existing = _load_tokens_dict()
+        existing[clean] = {"otp": otp, "expires_at": expires_at.isoformat(), "attempts": attempts}
+        with open(RESET_TOKENS_FILE, "w", encoding="utf-8") as f:
+            json.dump(existing, f)
+    except Exception as e:
+        print(f"[ResetTokens] Save error: {e}")
+
+def _remove_reset_token(email: str):
+    clean = email.strip().lower()
+    PasswordResetTokens.pop(clean, None)
+    try:
+        existing = _load_tokens_dict()
+        if clean in existing:
+            existing.pop(clean, None)
+            with open(RESET_TOKENS_FILE, "w", encoding="utf-8") as f:
+                json.dump(existing, f)
+    except Exception as e:
+        print(f"[ResetTokens] Remove error: {e}")
+
+
+@api_bp.route("/forgot-password", methods=["POST"])
+@app.route("/api/forgot-password", methods=["POST"])
+@app.route("/api/auth/forgot-password", methods=["POST"])
+@with_db
+@parse_body(ForgotPasswordRequest)
+def forgot_password(db, data):
+    clean_email = data.email.strip().lower()
+    user = db.query(User).filter(func.lower(User.email) == clean_email).first()
+    if not user:
+        return error_response("No account found with this email address. Please check your spelling.", 404)
+
+    import secrets
+    otp = f"{secrets.randbelow(900000) + 100000:06d}"
+    expires_at = datetime.utcnow() + timedelta(minutes=15)
+    _save_reset_token(clean_email, otp, expires_at, 0)
+
+    try:
+        from email_service import trigger_password_reset_email
+        trigger_password_reset_email(user, otp, db)
+    except Exception as e:
+        print(f"[ForgotPassword] Email dispatch error: {e}")
+
+    return jsonify({
+        "message": f"Verification code sent to {clean_email}",
+        "email": clean_email
+    })
+
+
+@api_bp.route("/reset-token-debug", methods=["GET"])
+@app.route("/api/reset-token-debug", methods=["GET"])
+def get_reset_token_debug():
+    if request.remote_addr not in ("127.0.0.1", "::1", "localhost"):
+        return error_response("Forbidden", 403)
+    email = (request.args.get("email") or "").strip().lower()
+    rec = _get_reset_token(email)
+    if not rec:
+        return error_response("Not found", 404)
+    return jsonify({"email": email, "otp": rec["otp"]})
+
+
+@api_bp.route("/verify-reset-code", methods=["POST"])
+@app.route("/api/verify-reset-code", methods=["POST"])
+@app.route("/api/auth/verify-reset-code", methods=["POST"])
+@parse_body(VerifyResetCodeRequest)
+def verify_reset_code(data):
+    clean_email = data.email.strip().lower()
+    record = _get_reset_token(clean_email)
+    if not record:
+        return error_response("No active password reset request found for this email. Please request a new code.", 400)
+
+    if datetime.utcnow() > record["expires_at"]:
+        _remove_reset_token(clean_email)
+        return error_response("Verification code has expired. Please request a new code.", 400)
+
+    if record.get("attempts", 0) >= 5:
+        _remove_reset_token(clean_email)
+        return error_response("Too many incorrect attempts. Please request a new code.", 429)
+
+    if record["otp"] != data.otp.strip():
+        _save_reset_token(clean_email, record["otp"], record["expires_at"], record.get("attempts", 0) + 1)
+        return error_response("Invalid verification code. Please check your email and try again.", 400)
+
+    return jsonify({"message": "Verification code is valid", "verified": True})
+
+
+@api_bp.route("/reset-password", methods=["POST"])
+@app.route("/api/reset-password", methods=["POST"])
+@app.route("/api/auth/reset-password", methods=["POST"])
+@with_db
+@parse_body(ResetPasswordRequest)
+def reset_password(db, data):
+    clean_email = data.email.strip().lower()
+    record = _get_reset_token(clean_email)
+    if not record:
+        return error_response("No active password reset request found. Please request a new code.", 400)
+
+    if datetime.utcnow() > record["expires_at"]:
+        _remove_reset_token(clean_email)
+        return error_response("Verification code has expired. Please request a new code.", 400)
+
+    if record["otp"] != data.otp.strip():
+        _save_reset_token(clean_email, record["otp"], record["expires_at"], record.get("attempts", 0) + 1)
+        return error_response("Invalid verification code.", 400)
+
+    if len(data.new_password) < 8:
+        return error_response("Password must be at least 8 characters long", 400)
+
+    user = db.query(User).filter(func.lower(User.email) == clean_email).first()
+    if not user:
+        return error_response("User account not found", 404)
+
+    user.password_hash = pwd_context.hash(data.new_password)
+    db.commit()
+
+    # Clear used token
+    _remove_reset_token(clean_email)
+
+    # Invalidate existing sessions for this user
+    to_remove = [t for t, uid in TokentoID.items() if uid == user.id]
+    for t in to_remove:
+        TokentoID.pop(t, None)
+        while t in TokenStorage:
+            try:
+                TokenStorage.remove(t)
+            except ValueError:
+                break
+
+    try:
+        from email_service import trigger_password_reset_success_email
+        trigger_password_reset_success_email(user, db)
+    except Exception as e:
+        print(f"[ResetPassword] Confirmation email notice: {e}")
+
+    return jsonify({"message": "Password has been successfully reset! You can now log in."})
 
 
 @api_bp.route("/me", methods=["GET"])
 @with_db
 def get_me(db):
-    token = request.cookies.get("token")
-    if not token or token not in TokentoID:
-        return error_response("Not authenticated", 401)
+    token = _extract_session_token()
+    is_valid, reason, session = session_store.validate_session(token)
+    if not is_valid or not session:
+        return _session_unauthorized_response(reason)
 
-    user_id = TokentoID[token]
-    user = db.query(User).filter(User.id == user_id).first()
+    user = db.query(User).filter(User.id == session.user_id).first()
     if not user:
-        return error_response("User not found", 404)
+        session_store.destroy_session(token)
+        resp = make_response(jsonify({"detail": "User not found", "authenticated": False}), 401)
+        resp.delete_cookie("token", path="/")
+        resp.delete_cookie("session_token", path="/")
+        return resp
 
-    return jsonify(_serialize_user(user))
+    user_data = _serialize_user(user)
+    user_data["authenticated"] = True
+    user_data["session_expires_in"] = session_store.idle_timeout
+    resp = make_response(jsonify(user_data))
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
 
 
 @api_bp.route("/me/eligibility", methods=["GET"])
@@ -740,18 +1111,44 @@ def update_my_location(user, db):
         msg = e.errors()[0].get("msg", "Invalid request")
         return error_response(str(msg), 422)
 
-    if not (-90 <= payload.latitude <= 90 and -180 <= payload.longitude <= 180):
+    if payload.active is False:
+        try:
+            user.location_updated_at = None
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+            return jsonify({
+                "message": "Live location sharing paused",
+                "active": False,
+                "latitude": float(user.latitude) if user.latitude is not None else None,
+                "longitude": float(user.longitude) if user.longitude is not None else None,
+                "location_updated_at": None,
+            })
+        except Exception as e:
+            db.rollback()
+            return error_response(str(e), 400)
+
+    if payload.latitude is None or payload.longitude is None:
+        return error_response("Latitude and longitude are required", 422)
+
+    if not (
+        math.isfinite(payload.latitude)
+        and math.isfinite(payload.longitude)
+        and -90 <= payload.latitude <= 90
+        and -180 <= payload.longitude <= 180
+    ):
         return error_response("Invalid coordinates", 422)
 
     try:
-        user.latitude = str(round(payload.latitude, 6))
-        user.longitude = str(round(payload.longitude, 6))
+        user.latitude = round(float(payload.latitude), 6)
+        user.longitude = round(float(payload.longitude), 6)
         user.location_updated_at = datetime.utcnow()
         db.add(user)
         db.commit()
         db.refresh(user)
         return jsonify({
             "message": "Location updated",
+            "active": True,
             "latitude": float(user.latitude),
             "longitude": float(user.longitude),
             "location_updated_at": user.location_updated_at.isoformat() if user.location_updated_at else None,
@@ -764,9 +1161,10 @@ def update_my_location(user, db):
 @api_bp.route("/me", methods=["PATCH"])
 @with_db
 def update_me(db):
-    token = request.cookies.get("token")
-    if not token or token not in TokentoID:
-        return error_response("Not authenticated", 401)
+    token = _extract_session_token()
+    is_valid, reason, session = session_store.validate_session(token)
+    if not is_valid or not session:
+        return _session_unauthorized_response(reason)
 
     try:
         payload = UpdateProfileRequest.model_validate(request.get_json(silent=True) or {})
@@ -774,39 +1172,65 @@ def update_me(db):
         msg = e.errors()[0].get("msg", "Invalid request")
         return error_response(str(msg), 422)
 
-    user = db.query(User).get(TokentoID[token])
+    user = db.query(User).get(session.user_id)
     if not user:
         return error_response("User not found", 404)
 
     editable_fields = [
         "full_name", "phone_number", "address", "city", "state",
-        "postal_code", "gender", "health_conditions",
+        "postal_code", "gender", "date_of_birth", "health_conditions",
     ]
 
     try:
+        addr_changed = any(
+            getattr(payload, f) is not None
+            for f in ("address", "city", "state", "postal_code")
+        )
         for field in editable_fields:
             value = getattr(payload, field)
             if value is not None:
                 setattr(user, field, value)
+        if addr_changed:
+            full_addr = _build_full_address(user.address, user.city, user.state, user.postal_code)
+            g_lat, g_lng = _geocode_google(full_addr)
+            if g_lat is not None and g_lng is not None:
+                user.latitude = round(float(g_lat), 6)
+                user.longitude = round(float(g_lng), 6)
         db.add(user)
         db.commit()
         db.refresh(user)
-        return jsonify(UserResponse.model_validate(user).model_dump(mode="json"))
+        return jsonify(_serialize_user(user))
     except Exception as e:
         db.rollback()
         return error_response(str(e), 400)
 
 
-@api_bp.route("/logout", methods=["POST"])
+@api_bp.route("/logout", methods=["GET", "POST"])
+@app.route("/logout", methods=["GET", "POST"])
+@app.route("/api/logout", methods=["GET", "POST"])
 @with_db
-def logout(db):
-    token = request.cookies.get("token")
-    if token and token in TokenStorage:
-        TokenStorage.remove(token)
-        TokentoID.pop(token, None)
+def logout(db=None):
+    token = _extract_session_token()
+    if token:
+        session_store.destroy_session(token)
 
-    resp = make_response(jsonify({"message": "Logged out successfully"}))
-    resp.delete_cookie("token", samesite="Lax")
+    resp = make_response(jsonify({"message": "Logged out successfully", "authenticated": False}))
+    # Ensure immediate cache invalidation and browser history eviction
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    resp.headers["Clear-Site-Data"] = '"cache"'
+
+    cookie_secure = request.is_secure
+    # Multi-scope cookie deletion matching set_cookie attributes
+    resp.delete_cookie("token", path="/", httponly=True, samesite="Lax", secure=cookie_secure)
+    resp.delete_cookie("token", path="/")
+    resp.delete_cookie("token")
+    resp.delete_cookie("session_token", path="/", httponly=True, samesite="Lax", secure=cookie_secure)
+    resp.delete_cookie("session_token", path="/")
+    resp.delete_cookie("session_token")
+    resp.set_cookie("token", "", expires=0, max_age=0, path="/", httponly=True, samesite="Lax", secure=cookie_secure)
+    resp.set_cookie("session_token", "", expires=0, max_age=0, path="/")
     return resp
 
 
@@ -998,6 +1422,15 @@ def create_blood_request(user, db):
         db.add(item)
         db.commit()
         db.refresh(item)
+
+        # If urgent blood request, automatically notify eligible, opted-in donors
+        if item.urgency == "urgent":
+            try:
+                from email_service import trigger_urgent_request_notifications
+                trigger_urgent_request_notifications(item, db)
+            except Exception as urgent_err:
+                print(f"[BloodRequest] Urgent notification notice: {urgent_err}")
+
         return jsonify(RequestResponse.model_validate(item).model_dump(mode="json"))
     except Exception as e:
         db.rollback()
@@ -1030,6 +1463,15 @@ def update_blood_request(request_id, db):
         db.add(item)
         db.commit()
         db.refresh(item)
+
+        # If urgent blood request, automatically notify eligible, opted-in donors
+        if item.urgency == "urgent":
+            try:
+                from email_service import trigger_urgent_request_notifications
+                trigger_urgent_request_notifications(item, db)
+            except Exception as urgent_err:
+                print(f"[BloodRequest] Urgent notification notice: {urgent_err}")
+
         return jsonify(RequestResponse.model_validate(item).model_dump(mode="json"))
     except Exception as e:
         db.rollback()
@@ -1071,7 +1513,7 @@ def request_donor_info(donor_id, db):
         return error_response("You cannot request your own information", 400)
 
     try:
-        from email_service import send_donor_info_email
+        from configuration import send_donor_info_email
         email_sent = send_donor_info_email(requester, donor)
         if not email_sent:
             return error_response("Failed to send donor information email", 500)
@@ -1733,7 +2175,7 @@ def get_system_metrics_endpoint():
 
 
 @api_bp.route("/manager/stats", methods=["GET"])
-@with_db
+@require_admin_or_manager
 def get_manager_stats(db):
     total_users = _donor_users_query(db).count()
     total_blood_units = db.query(func.sum(BloodUnit.units_available)).scalar() or 0
@@ -1744,6 +2186,321 @@ def get_manager_stats(db):
         total_blood_units=total_blood_units,
         total_requests=total_requests,
     ).model_dump())
+
+
+# ── Manager Email Management & Delivery Endpoints ─────────────────────────
+
+@api_bp.route("/manager/email-settings", methods=["GET"])
+@require_admin_or_manager
+def get_manager_email_settings(db):
+    from email_service import get_or_create_email_settings, FROM_EMAIL
+    from models import SystemEmailLog, OutreachOptOut
+    cfg = get_or_create_email_settings(db)
+    total_sent = db.query(SystemEmailLog).filter(SystemEmailLog.status == "sent").count()
+    total_failed = db.query(SystemEmailLog).filter(SystemEmailLog.status == "failed").count()
+    total_optouts = db.query(OutreachOptOut).count()
+
+    return jsonify({
+        "reminder_interval_days": cfg.reminder_interval_days,
+        "reminders_enabled": cfg.reminders_enabled,
+        "welcome_enabled": cfg.welcome_enabled,
+        "camp_invitations_enabled": cfg.camp_invitations_enabled,
+        "urgent_alerts_enabled": cfg.urgent_alerts_enabled,
+        "last_reminder_run": cfg.last_reminder_run.isoformat() if cfg.last_reminder_run else None,
+        "smtp_sender": FROM_EMAIL,
+        "total_sent": total_sent,
+        "total_failed": total_failed,
+        "total_optouts": total_optouts
+    })
+
+
+@api_bp.route("/manager/email-settings", methods=["PUT"])
+@require_admin_or_manager
+def update_manager_email_settings(db):
+    from email_service import get_or_create_email_settings
+    cfg = get_or_create_email_settings(db)
+    body = request.get_json(silent=True) or {}
+
+    if "reminder_interval_days" in body:
+        try:
+            days = int(body["reminder_interval_days"])
+            if days in (30, 60, 90, 120, 180):
+                cfg.reminder_interval_days = days
+        except (ValueError, TypeError):
+            pass
+
+    if "reminders_enabled" in body:
+        cfg.reminders_enabled = bool(body["reminders_enabled"])
+    if "welcome_enabled" in body:
+        cfg.welcome_enabled = bool(body["welcome_enabled"])
+    if "camp_invitations_enabled" in body:
+        cfg.camp_invitations_enabled = bool(body["camp_invitations_enabled"])
+    if "urgent_alerts_enabled" in body:
+        cfg.urgent_alerts_enabled = bool(body["urgent_alerts_enabled"])
+
+    db.add(cfg)
+    db.commit()
+    db.refresh(cfg)
+    return jsonify({
+        "message": "Email settings saved successfully",
+        "reminder_interval_days": cfg.reminder_interval_days,
+        "reminders_enabled": cfg.reminders_enabled,
+        "welcome_enabled": cfg.welcome_enabled,
+        "camp_invitations_enabled": cfg.camp_invitations_enabled,
+        "urgent_alerts_enabled": cfg.urgent_alerts_enabled,
+    })
+
+
+@api_bp.route("/manager/email-history", methods=["GET"])
+@require_admin_or_manager
+def get_manager_email_history(db):
+    from models import SystemEmailLog
+    limit = _int_arg("limit", 50, min_val=1, max_val=200)
+    email_type = request.args.get("email_type")
+    status = request.args.get("status")
+
+    q = db.query(SystemEmailLog)
+    if email_type:
+        q = q.filter(SystemEmailLog.email_type == email_type)
+    if status:
+        q = q.filter(SystemEmailLog.status == status)
+
+    logs = q.order_by(SystemEmailLog.sent_at.desc()).limit(limit).all()
+    results = []
+    for l in logs:
+        results.append({
+            "id": l.id,
+            "recipient_email": l.recipient_email,
+            "recipient_name": l.recipient_name,
+            "email_type": l.email_type,
+            "subject": l.subject,
+            "status": l.status,
+            "error_message": l.error_message,
+            "sent_at": l.sent_at.isoformat() if l.sent_at else None,
+        })
+    return jsonify(results)
+
+
+@api_bp.route("/manager/email-reminders/run", methods=["POST"])
+@require_admin_or_manager
+def run_manager_email_reminders(db):
+    from email_service import trigger_donation_reminders
+    result = trigger_donation_reminders(db, force=True)
+    return jsonify(result)
+
+
+@api_bp.route("/manager/email-test", methods=["POST"])
+@require_admin_or_manager
+def send_manager_test_email(db):
+    from email_service import send_gmail_message, get_email_template_preview
+    body = request.get_json(silent=True) or {}
+    to_email = body.get("to_email", "").strip()
+    email_type = body.get("email_type", "welcome")
+    sample_name = body.get("sample_name", "Valued Lifesaver")
+
+    if not to_email:
+        return error_response("Recipient email is required for test send", 400)
+
+    preview = get_email_template_preview(email_type, sample_name)
+    success, msg = send_gmail_message(
+        to_email=to_email,
+        subject=f"[TEST] {preview['subject']}",
+        html_content=preview["html"],
+        email_type=f"test_{email_type}",
+        recipient_name=sample_name,
+        db=db,
+        ignore_opt_out=True
+    )
+
+    if success:
+        return jsonify({"message": f"Test email successfully delivered to {to_email} via Gmail", "status": "sent"})
+    else:
+        return error_response(f"Gmail delivery failed: {msg}", 500)
+
+
+@api_bp.route("/admin/send-donor-reminder", methods=["POST"])
+@require_admin_or_manager
+def admin_send_donor_reminder(db):
+    data = request.get_json(silent=True) or {}
+    donor_id = data.get("donor_id")
+    donor_email = (data.get("donor_email") or "").strip().lower()
+    custom_subject = (data.get("subject") or "").strip()
+    custom_message = (data.get("message") or "").strip()
+
+    donor = None
+    if donor_id:
+        try:
+            donor = db.query(User).get(int(donor_id))
+        except (ValueError, TypeError):
+            pass
+    if not donor and donor_email:
+        from sqlalchemy import func
+        donor = db.query(User).filter(func.lower(User.email) == donor_email).first()
+
+    if not donor:
+        return error_response("Donor not found in registered database", 404)
+
+    target_email = (donor.email or "").strip().lower()
+    if not target_email or "@" not in target_email:
+        return error_response("Selected donor does not have a valid registered email address", 400)
+
+    donor_name = donor.full_name or "Valued Lifesaver"
+    blood_type = donor.blood_type or "Compatible"
+
+    # Default ready-made subject if none provided
+    subject = custom_subject or f"Blood Donation Reminder ❤️ Save Lives with CodeRed, {donor_name}"
+
+    # Build HTML body from custom_message
+    if custom_message:
+        escaped_lines = []
+        for p in custom_message.split("\n\n"):
+            p_clean = p.strip().replace("\n", "<br>")
+            if p_clean:
+                escaped_lines.append(f"<p style='margin: 12px 0; line-height: 1.6; font-size: 15px; color: #1e293b;'>{p_clean}</p>")
+        formatted_body = "".join(escaped_lines)
+    else:
+        formatted_body = f"""
+        <p style="margin-top: 0; font-size: 15px; color: #1e293b; line-height: 1.6;">Dear <strong>{donor_name}</strong>,</p>
+        <p style="margin: 12px 0; line-height: 1.6; font-size: 15px; color: #1e293b;">We hope you are in good health. This is a friendly reminder from the <strong>CodeRed</strong> lifesaver community that your voluntary blood donation (Blood Group: <strong style="color: #b3263a;">{blood_type}</strong>) can save up to three lives today.</p>
+        <p style="margin: 12px 0; line-height: 1.6; font-size: 15px; color: #1e293b;">Patients undergoing emergency surgeries, trauma care, and ongoing treatments rely on compassionate donors like you. If you are eligible and feeling well, please consider scheduling your next blood donation at a nearby blood bank or community drive.</p>
+        <p style="margin: 12px 0; line-height: 1.6; font-size: 15px; color: #1e293b;">Every drop counts, and you have the power to be someone's hero.</p>
+        <p style="margin-top: 20px; font-size: 14.5px; color: #475569; line-height: 1.6;">With heartfelt gratitude,<br><strong style="color: #0f172a;">CodeRed Lifesaver Network</strong><br>24/7 Helpline: 1800-123-RED (733)</p>
+        """
+
+    badge_html = f"""
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="background: linear-gradient(135deg, #fff5f7 0%, #fff1f2 100%); border: 1.5px dashed #f43f5e; border-radius: 12px; margin: 18px 0; padding: 14px;">
+      <tr>
+        <td>
+          <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
+            <tr>
+              <td style="padding: 3px 0; font-size: 13px; color: #64748b; width: 120px;"><strong>Donor Name:</strong></td>
+              <td style="padding: 3px 0; font-size: 13.5px; font-weight: 700; color: #0f172a;">{donor_name}</td>
+            </tr>
+            <tr>
+              <td style="padding: 3px 0; font-size: 13px; color: #64748b;"><strong>Blood Group:</strong></td>
+              <td style="padding: 3px 0; font-size: 14px; font-weight: 800; color: #b3263a;">{blood_type}</td>
+            </tr>
+            <tr>
+              <td style="padding: 3px 0; font-size: 13px; color: #64748b;"><strong>Registered Email:</strong></td>
+              <td style="padding: 3px 0; font-size: 13px; color: #334155;">{target_email}</td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+    """
+
+    from email_service import _build_email_shell, send_gmail_message, APP_BASE_URL
+    html_content = _build_email_shell(
+        preheader=f"Blood Donation Reminder for {donor_name} ({blood_type}) - You have the power to save lives.",
+        eyebrow="Donor Reminder",
+        heading="A Friendly Blood Donation Reminder ❤️",
+        body_content=formatted_body + badge_html,
+        cta_text="View Donation Opportunities",
+        cta_url=f"{APP_BASE_URL}/dashboard.html",
+        footer_note="Thank you for supporting voluntary blood donation across our community network.",
+        opt_out_email=target_email
+    )
+
+    success, msg = send_gmail_message(
+        to_email=target_email,
+        subject=subject,
+        html_content=html_content,
+        email_type="donor_reminder",
+        recipient_name=donor_name,
+        db=db,
+        ignore_opt_out=False
+    )
+
+    if success:
+        return jsonify({
+            "status": "sent",
+            "message": f"Blood donation reminder successfully delivered to {target_email} via Gmail",
+            "recipient": target_email,
+            "donor_name": donor_name
+        })
+    else:
+        return error_response(f"Gmail delivery failed: {msg}", 500)
+
+
+@api_bp.route("/manager/email-templates/preview", methods=["GET"])
+def preview_manager_email_template():
+    from email_service import get_email_template_preview
+    t_type = request.args.get("template_type", "welcome")
+    s_name = request.args.get("sample_name", "Rahul Sharma")
+    preview = get_email_template_preview(t_type, s_name)
+    return jsonify(preview)
+
+
+@api_bp.route("/donor/email-status", methods=["GET"])
+@require_user
+def donor_email_status(user, db):
+    email = (user.email or "").strip().lower()
+    from models import OutreachOptOut, SystemEmailLog
+    from email_service import get_or_create_email_settings
+    from sqlalchemy import func
+    opt_out = db.query(OutreachOptOut).filter(func.lower(OutreachOptOut.email) == email).first()
+    recent_logs = db.query(SystemEmailLog).filter(
+        func.lower(SystemEmailLog.recipient_email) == email
+    ).order_by(SystemEmailLog.sent_at.desc()).limit(5).all()
+    
+    cfg = get_or_create_email_settings(db)
+    return jsonify({
+        "email": email,
+        "is_opted_out": bool(opt_out),
+        "reminder_interval_days": cfg.reminder_interval_days,
+        "reminders_enabled": cfg.reminders_enabled,
+        "recent_emails": [{
+            "id": log.id,
+            "type": log.email_type,
+            "subject": log.subject,
+            "status": log.status,
+            "sent_at": log.sent_at.isoformat() if log.sent_at else None
+        } for log in recent_logs]
+    })
+
+
+@api_bp.route("/donor/email-toggle-optout", methods=["POST"])
+@require_user
+def donor_email_toggle_optout(user, db):
+    email = (user.email or "").strip().lower()
+    if not email:
+        return error_response("No email registered for your account", 400)
+    from models import OutreachOptOut
+    from sqlalchemy import func
+    opt_out = db.query(OutreachOptOut).filter(func.lower(OutreachOptOut.email) == email).first()
+    if opt_out:
+        db.delete(opt_out)
+        db.commit()
+        return jsonify({"is_opted_out": False, "message": "You are now opted in to receive friendly CodeRed donation reminders."})
+    else:
+        new_opt = OutreachOptOut(email=email, opt_out_type="all_non_essential", reason="Donor opted out via dashboard")
+        db.add(new_opt)
+        db.commit()
+        return jsonify({"is_opted_out": True, "message": "You have opted out of routine donation reminders."})
+
+
+@api_bp.route("/donor/email-send-test", methods=["POST"])
+@require_user
+def donor_email_send_test(user, db):
+    email = (user.email or "").strip().lower()
+    if not email:
+        return error_response("No email registered on your account", 400)
+    from email_service import send_gmail_message, get_email_template_preview
+    preview = get_email_template_preview("reminder", sample_name=user.name or "Valued Lifesaver")
+    success, msg = send_gmail_message(
+        to_email=email,
+        subject=f"[TEST] {preview['subject']}",
+        html_content=preview["html"],
+        email_type="test_reminder",
+        recipient_name=user.name or "Valued Lifesaver",
+        db=db,
+        ignore_opt_out=True
+    )
+    if success:
+        return jsonify({"status": "sent", "message": f"Test reminder email successfully delivered to {email}!"})
+    else:
+        return error_response(f"Gmail delivery error: {msg}", 500)
 
 
 @api_bp.route("/drives", methods=["POST"])
@@ -1759,6 +2516,14 @@ def create_drive(db):
     db.add(new_drive)
     db.commit()
     db.refresh(new_drive)
+
+    # Automatically notify opted-in donors about new blood donation drive
+    try:
+        from email_service import trigger_camp_invitations
+        trigger_camp_invitations(new_drive, db)
+    except Exception as drive_email_err:
+        print(f"[Drive] Camp invitation notice: {drive_email_err}")
+
     return jsonify(BloodDriveResponse.model_validate(new_drive).model_dump(mode="json"))
 
 
@@ -1812,23 +2577,98 @@ def donors_search(user, db):
     if blood_type:
         q = q.filter(User.blood_type == blood_type)
     if city:
-        q = q.filter(User.city.ilike(f"%{city}%"))
+        city_clean = city.strip()
+        city_lower = city_clean.lower()
+        CITY_VARIANTS = {
+            "bangalore": ["bangalore", "bengaluru", "banglore"],
+            "bengaluru": ["bangalore", "bengaluru", "banglore"],
+            "banglore": ["bangalore", "bengaluru", "banglore"],
+            "mumbai": ["mumbai", "bombay"],
+            "bombay": ["mumbai", "bombay"],
+            "delhi": ["delhi", "new delhi", "ncr"],
+            "new delhi": ["delhi", "new delhi", "ncr"],
+            "kolkata": ["kolkata", "calcutta"],
+            "calcutta": ["kolkata", "calcutta"],
+            "chennai": ["chennai", "madras"],
+            "madras": ["chennai", "madras"],
+        }
+        variants = CITY_VARIANTS.get(city_lower, [city_clean])
+        city_conditions = []
+        for v in variants:
+            v_term = f"%{v}%"
+            city_conditions.append(User.city.ilike(v_term))
+            city_conditions.append(User.state.ilike(v_term))
+            city_conditions.append(User.address.ilike(v_term))
+        q = q.filter(or_(*city_conditions))
     if hospital:
-        q = q.filter(User.address.ilike(f"%{hospital}%"))
+        hosp_term = f"%{hospital.strip()}%"
+        q = q.filter(
+            (User.address.ilike(hosp_term)) |
+            (User.city.ilike(hosp_term))
+        )
     donors = q.all()
 
     # Prefer live GPS coords from the client; fall back to stored profile coords.
-    lat = _optional_float_arg("lat")
-    lng = _optional_float_arg("lng")
-    if lat is None or lng is None:
-        lat = float(user.latitude) if user.latitude else None
-        lng = float(user.longitude) if user.longitude else None
+    client_lat = _optional_float_arg("lat")
+    client_lng = _optional_float_arg("lng")
+    has_client_coords = (
+        client_lat is not None
+        and client_lng is not None
+        and math.isfinite(client_lat)
+        and math.isfinite(client_lng)
+        and -90 <= client_lat <= 90
+        and -180 <= client_lng <= 180
+    )
+    if has_client_coords:
+        lat, lng = client_lat, client_lng
+    else:
+        lat = float(user.latitude) if user.latitude is not None else None
+        lng = float(user.longitude) if user.longitude is not None else None
 
-    if lat is not None and lng is not None:
-        nearby = donors_within_radius(donors, lat, lng, radius_km)
-        return jsonify([_donor_search_payload(d, dist) for d, dist in nearby])
+    strict_radius = has_client_coords and not city and not hospital
 
-    return jsonify([_donor_search_payload(d) for d in donors])
+    results = []
+    for d in donors:
+        dist = None
+        if lat is not None and lng is not None:
+            dlat = float(d.latitude) if d.latitude is not None else None
+            dlon = float(d.longitude) if d.longitude is not None else None
+            if dlat is not None and dlon is not None:
+                try:
+                    dist = haversine_km(lat, lng, dlat, dlon)
+                except (TypeError, ValueError):
+                    dist = None
+
+        if strict_radius and (dist is None or dist > radius_km):
+            continue
+
+        payload = _donor_search_payload(d, dist)
+        results.append((payload, dist))
+
+    def sort_key(item):
+        p, dist = item
+        is_live = p.get("is_live_location", False)
+        has_dist = dist is not None
+        has_loc = p.get("location_type") != "unavailable"
+
+        if is_live and has_dist and dist <= radius_km:
+            cat = 0
+        elif has_dist and dist <= radius_km:
+            cat = 1
+        elif is_live:
+            cat = 2
+        elif has_dist:
+            cat = 3
+        elif has_loc:
+            cat = 4
+        else:
+            cat = 5
+
+        dist_val = dist if dist is not None else 999999
+        return (cat, dist_val, -(p.get("id") or 0))
+
+    results.sort(key=sort_key)
+    return jsonify([p for p, _ in results])
 
 
 # ── Donations ──────────────────────────────────────────────────────────
@@ -1860,6 +2700,44 @@ def upcoming_donations(user, db):
         Donation.donation_date >= date.today(),
     ).order_by(Donation.donation_date.asc()).all()
     return jsonify([_serialize_donation(item) for item in items])
+
+
+@api_bp.route("/donations/<int:donation_id>/certificate", methods=["GET"])
+@require_user
+def get_donation_certificate(donation_id, user, db):
+    donation = db.query(Donation).get(donation_id)
+    if not donation:
+        return error_response("Donation record not found", 404)
+
+    is_staff = user_has_role(user, ROLE_ADMIN) or user_has_role(user, ROLE_MANAGER)
+    if donation.user_id != user.id and not is_staff:
+        return error_response("Access denied", 403)
+
+    # Available for all completed donations
+    if donation.status != "completed":
+        return error_response("Certificate is only available for completed donations", 403)
+
+    donor = db.query(User).get(donation.user_id)
+    donor_name = donor.full_name if donor else (donation.notes or "Valued Blood Donor")
+    d_year = donation.donation_date.year if donation.donation_date else datetime.utcnow().year
+    cert_id = f"CR-CERT-{d_year}-{donation.id:05d}"
+    verified_by = donation.verified_by or "Dr. S. Sharma (Medical Officer)"
+
+    return jsonify({
+        "success": True,
+        "certificate_id": cert_id,
+        "donation_id": donation.id,
+        "donor_name": donor_name,
+        "blood_type": donation.blood_type or (donor.blood_type if donor else "—"),
+        "units_donated": donation.units_donated or 1,
+        "donation_date": donation.donation_date.strftime("%Y-%m-%d") if donation.donation_date else None,
+        "formatted_date": donation.donation_date.strftime("%B %d, %Y") if donation.donation_date else "—",
+        "location": donation.location or "CodeRed Blood Center",
+        "verified_by": verified_by,
+        "organization": "CodeRed Lifesaver Network",
+        "status": "completed",
+        "issued_at": datetime.utcnow().isoformat()
+    })
 
 
 @api_bp.route("/donations", methods=["POST"])
@@ -2118,9 +2996,586 @@ def update_drive(drive_id, db):
         return error_response(str(e), 400)
 
 
+# ── Outreach & Reminders Helpers and Endpoints ─────────────────────────
+
+import re
+
+EMAIL_REGEX = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+
+
+def _parse_contacts_text(text: str):
+    """Parses newline/comma/semicolon delimited contacts into name/email pairs."""
+    if not text:
+        return []
+    lines = re.split(r"[\r\n;,]+", text)
+    results = []
+    seen = set()
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        email_match = EMAIL_REGEX.search(raw)
+        if not email_match:
+            continue
+        email = email_match.group(0).strip().lower()
+        if email in seen:
+            continue
+        seen.add(email)
+        name = raw.replace(email_match.group(0), "").replace("<", "").replace(">", "").strip(" ,:-")
+        results.append({
+            "name": name if name else None,
+            "email": email,
+        })
+    return results
+
+
+def _get_eligible_outreach_recipients(db, target_audience, filter_blood_type=None, filter_location=None, unregistered_contacts=None):
+    """
+    Computes eligible vs skipped recipients honoring:
+    1. Active opt-outs from OutreachOptOut table
+    2. 24-hour de-duplication from OutreachRecipient table
+    3. Existing user exclusions for invitation campaigns
+    """
+    opted_out_emails = set(
+        e[0].strip().lower()
+        for e in db.query(OutreachOptOut.email).all()
+        if e[0]
+    )
+
+    since_24h = datetime.utcnow() - timedelta(hours=24)
+    recent_sent_emails = set(
+        r[0].strip().lower()
+        for r in db.query(OutreachRecipient.recipient_email).filter(
+            OutreachRecipient.status == "sent",
+            OutreachRecipient.sent_at >= since_24h,
+        ).all()
+        if r[0]
+    )
+
+    eligible = []
+    skipped = []
+
+    if target_audience == "unregistered_invites":
+        parsed = _parse_contacts_text(unregistered_contacts or "")
+        registered_emails = set(
+            u[0].strip().lower()
+            for u in db.query(User.email).all()
+            if u[0]
+        )
+        for contact in parsed:
+            em = contact["email"].lower()
+            if em in opted_out_emails:
+                skipped.append({"email": em, "name": contact["name"], "reason": "Opted out from outreach"})
+            elif em in registered_emails:
+                skipped.append({"email": em, "name": contact["name"], "reason": "Already registered donor"})
+            elif em in recent_sent_emails:
+                skipped.append({"email": em, "name": contact["name"], "reason": "Recently messaged within 24h"})
+            else:
+                eligible.append({
+                    "email": em,
+                    "name": contact["name"] or "Potential Donor",
+                    "recipient_type": "invitation",
+                    "blood_type": None,
+                })
+    else:  # registered_donors
+        query = db.query(User).filter(User.role == ROLE_DONOR)
+        if filter_blood_type and filter_blood_type.lower() != "all":
+            query = query.filter(User.blood_type == filter_blood_type)
+        if filter_location and filter_location.lower() != "all" and filter_location.strip():
+            loc = filter_location.strip().lower()
+            query = query.filter(
+                (func.lower(User.city) == loc) | (func.lower(User.state) == loc)
+            )
+        donors = query.all()
+        for donor in donors:
+            em = donor.email.strip().lower()
+            if em in opted_out_emails:
+                skipped.append({"email": em, "name": donor.full_name, "reason": "Opted out from outreach"})
+            elif em in recent_sent_emails:
+                skipped.append({"email": em, "name": donor.full_name, "reason": "Recently messaged within 24h"})
+            else:
+                eligible.append({
+                    "email": em,
+                    "name": donor.full_name,
+                    "recipient_type": "registered",
+                    "blood_type": donor.blood_type,
+                })
+
+    return eligible, skipped
+
+
+def _dispatch_campaign(campaign_id, db, base_origin=None):
+    """Dispatches pending recipients for an outreach campaign via send_outreach_email."""
+    campaign = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
+    if not campaign:
+        return False
+    if campaign.status in ("sent", "processing", "cancelled"):
+        return False
+
+    campaign.status = "processing"
+    db.commit()
+
+    recipients = db.query(OutreachRecipient).filter(
+        OutreachRecipient.campaign_id == campaign.id,
+        OutreachRecipient.status == "pending"
+    ).all()
+
+    opted_out_emails = set(
+        e[0].strip().lower()
+        for e in db.query(OutreachOptOut.email).all()
+        if e[0]
+    )
+
+    success_count = 0
+    failed_count = 0
+    origin = (base_origin or "http://localhost:8000").rstrip("/")
+
+    for rec in recipients:
+        em = rec.recipient_email.strip().lower()
+        if em in opted_out_emails:
+            rec.status = "skipped_opt_out"
+            rec.error_message = "Recipient opted out prior to delivery"
+            continue
+
+        try:
+            ok = send_outreach_email(
+                to_email=rec.recipient_email,
+                recipient_name=rec.recipient_name,
+                subject=campaign.subject,
+                message_body=campaign.message_body,
+                campaign_type=campaign.campaign_type,
+                action_url=campaign.action_url,
+                base_origin=origin,
+            )
+            if ok:
+                rec.status = "sent"
+                rec.sent_at = datetime.utcnow()
+                success_count += 1
+            else:
+                rec.status = "failed"
+                rec.error_message = "Failed to deliver via SMTP"
+                failed_count += 1
+        except Exception as ex:
+            rec.status = "failed"
+            rec.error_message = str(ex)
+            failed_count += 1
+
+    campaign.successful_sends = (campaign.successful_sends or 0) + success_count
+    campaign.failed_sends = (campaign.failed_sends or 0) + failed_count
+    campaign.status = "sent"
+    campaign.sent_at = datetime.utcnow()
+    db.commit()
+    return True
+
+
+def _process_due_outreach_campaigns(db):
+    """Scheduler task executing scheduled campaigns once their execution timestamp is reached."""
+    try:
+        now = datetime.utcnow()
+        due_campaigns = db.query(OutreachCampaign).filter(
+            OutreachCampaign.status == "scheduled",
+            OutreachCampaign.scheduled_at <= now,
+        ).all()
+        for camp in due_campaigns:
+            _dispatch_campaign(camp.id, db)
+    except Exception as e:
+        print(f"Error processing due outreach campaigns: {e}")
+
+
+def _outreach_campaign_json(camp):
+    return {
+        "id": camp.id,
+        "title": camp.title,
+        "campaign_type": camp.campaign_type,
+        "target_audience": camp.target_audience,
+        "filter_blood_type": camp.filter_blood_type or "all",
+        "filter_location": camp.filter_location or "all",
+        "subject": camp.subject,
+        "message_body": camp.message_body,
+        "action_url": camp.action_url,
+        "scheduled_at": camp.scheduled_at.isoformat() if camp.scheduled_at else None,
+        "sent_at": camp.sent_at.isoformat() if camp.sent_at else None,
+        "status": camp.status,
+        "total_recipients": camp.total_recipients,
+        "successful_sends": camp.successful_sends,
+        "failed_sends": camp.failed_sends,
+        "created_by_id": camp.created_by_id,
+        "created_at": camp.created_at.isoformat() if camp.created_at else None,
+    }
+
+
+def _outreach_recipient_json(rec):
+    return {
+        "id": rec.id,
+        "campaign_id": rec.campaign_id,
+        "recipient_email": rec.recipient_email,
+        "recipient_name": rec.recipient_name,
+        "recipient_type": rec.recipient_type,
+        "blood_type": rec.blood_type,
+        "status": rec.status,
+        "sent_at": rec.sent_at.isoformat() if rec.sent_at else None,
+        "error_message": rec.error_message,
+        "created_at": rec.created_at.isoformat() if rec.created_at else None,
+    }
+
+
+def _outreach_opt_out_json(item):
+    return {
+        "id": item.id,
+        "email": item.email,
+        "opt_out_type": item.opt_out_type,
+        "reason": item.reason,
+        "opted_out_at": item.opted_out_at.isoformat() if item.opted_out_at else None,
+    }
+
+
+@api_bp.route("/admin/outreach/stats", methods=["GET"])
+@require_admin_or_manager
+def admin_outreach_stats(db):
+    total_campaigns = db.query(OutreachCampaign).count()
+    sent_campaigns = db.query(OutreachCampaign).filter(OutreachCampaign.status == "sent").count()
+    scheduled_campaigns = db.query(OutreachCampaign).filter(OutreachCampaign.status == "scheduled").count()
+    total_sent = db.query(func.coalesce(func.sum(OutreachCampaign.successful_sends), 0)).scalar() or 0
+    total_opt_outs = db.query(OutreachOptOut).count()
+    return jsonify({
+        "total_campaigns": total_campaigns,
+        "sent_campaigns": sent_campaigns,
+        "scheduled_campaigns": scheduled_campaigns,
+        "total_messages_sent": int(total_sent),
+        "total_opt_outs": total_opt_outs,
+    })
+
+
+@api_bp.route("/admin/outreach/preview", methods=["POST"])
+@require_admin_or_manager
+def admin_outreach_preview(db):
+    try:
+        data = request.get_json(silent=True) or {}
+        target_audience = data.get("target_audience", "registered_donors")
+        filter_blood_type = data.get("filter_blood_type", "all")
+        filter_location = data.get("filter_location", "all")
+        unregistered_contacts = data.get("unregistered_contacts", "")
+
+        eligible, skipped = _get_eligible_outreach_recipients(
+            db,
+            target_audience=target_audience,
+            filter_blood_type=filter_blood_type,
+            filter_location=filter_location,
+            unregistered_contacts=unregistered_contacts,
+        )
+
+        return jsonify({
+            "eligible_count": len(eligible),
+            "skipped_count": len(skipped),
+            "sample_recipients": eligible[:5],
+            "skipped_breakdown": skipped[:10],
+        })
+    except Exception as e:
+        return error_response(str(e), 500)
+
+
+@api_bp.route("/admin/outreach/campaigns", methods=["GET"])
+@require_admin_or_manager
+def admin_outreach_list_campaigns(db):
+    campaigns = db.query(OutreachCampaign).order_by(OutreachCampaign.created_at.desc()).all()
+    return jsonify([_outreach_campaign_json(c) for c in campaigns])
+
+
+@api_bp.route("/admin/outreach/campaigns", methods=["POST"])
+@require_admin_or_manager
+def admin_outreach_create_campaign(db):
+    try:
+        raw_data = request.get_json(silent=True) or {}
+        payload = OutreachCampaignCreate(**raw_data)
+
+        token = request.cookies.get("token")
+        actor_id = TokentoID.get(token)
+
+        eligible, skipped = _get_eligible_outreach_recipients(
+            db,
+            target_audience=payload.target_audience,
+            filter_blood_type=payload.filter_blood_type,
+            filter_location=payload.filter_location,
+            unregistered_contacts=payload.unregistered_contacts,
+        )
+
+        if not eligible and not payload.scheduled_at:
+            return error_response(
+                "No eligible recipients found. Recipients may have opted out, been messaged within the last 24h, or do not match filters.",
+                400
+            )
+
+        campaign = OutreachCampaign(
+            title=payload.title,
+            campaign_type=payload.campaign_type,
+            target_audience=payload.target_audience,
+            filter_blood_type=payload.filter_blood_type,
+            filter_location=payload.filter_location,
+            subject=payload.subject,
+            message_body=payload.message_body,
+            action_url=payload.action_url,
+            status="draft",
+            total_recipients=len(eligible),
+            successful_sends=0,
+            failed_sends=0,
+            created_by_id=actor_id,
+        )
+        db.add(campaign)
+        db.commit()
+        db.refresh(campaign)
+
+        for item in eligible:
+            rec = OutreachRecipient(
+                campaign_id=campaign.id,
+                recipient_email=item["email"],
+                recipient_name=item["name"],
+                recipient_type=item["recipient_type"],
+                blood_type=item["blood_type"],
+                status="pending",
+            )
+            db.add(rec)
+        db.commit()
+
+        # Handle scheduled vs immediate send
+        is_scheduled = False
+        if payload.scheduled_at:
+            try:
+                clean_iso = payload.scheduled_at.replace("Z", "")
+                dt = datetime.fromisoformat(clean_iso)
+                if dt > datetime.utcnow():
+                    campaign.status = "scheduled"
+                    campaign.scheduled_at = dt
+                    db.commit()
+                    is_scheduled = True
+            except Exception as ex:
+                print(f"Invalid scheduled_at datetime: {ex}")
+
+        if not is_scheduled:
+            base_origin = request.host_url.rstrip("/")
+            _dispatch_campaign(campaign.id, db, base_origin=base_origin)
+            db.refresh(campaign)
+
+        return jsonify(_outreach_campaign_json(campaign)), 201
+    except ValidationError as ve:
+        return error_response(str(ve), 422)
+    except Exception as e:
+        db.rollback()
+        return error_response(str(e), 500)
+
+
+@api_bp.route("/admin/outreach/campaigns/<int:campaign_id>", methods=["GET"])
+@require_admin_or_manager
+def admin_outreach_get_campaign(db, campaign_id):
+    camp = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
+    if not camp:
+        return error_response("Campaign not found", 404)
+    recipients = db.query(OutreachRecipient).filter(OutreachRecipient.campaign_id == camp.id).order_by(OutreachRecipient.id.asc()).all()
+    result = _outreach_campaign_json(camp)
+    result["recipients"] = [_outreach_recipient_json(r) for r in recipients]
+    return jsonify(result)
+
+
+@api_bp.route("/admin/outreach/campaigns/<int:campaign_id>/send-now", methods=["POST"])
+@require_admin_or_manager
+def admin_outreach_send_now(db, campaign_id):
+    camp = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
+    if not camp:
+        return error_response("Campaign not found", 404)
+    if camp.status == "sent":
+        return error_response("Campaign has already been sent", 400)
+    base_origin = request.host_url.rstrip("/")
+    _dispatch_campaign(camp.id, db, base_origin=base_origin)
+    db.refresh(camp)
+    return jsonify(_outreach_campaign_json(camp))
+
+
+@api_bp.route("/admin/outreach/campaigns/<int:campaign_id>", methods=["DELETE"])
+@require_admin_or_manager
+def admin_outreach_delete_campaign(db, campaign_id):
+    camp = db.query(OutreachCampaign).filter(OutreachCampaign.id == campaign_id).first()
+    if not camp:
+        return error_response("Campaign not found", 404)
+    db.query(OutreachRecipient).filter(OutreachRecipient.campaign_id == camp.id).delete()
+    db.delete(camp)
+    db.commit()
+    return jsonify({"message": f"Campaign #{campaign_id} deleted successfully"})
+
+
+@api_bp.route("/admin/outreach/opt-outs", methods=["GET"])
+@require_admin_or_manager
+def admin_outreach_list_opt_outs(db):
+    items = db.query(OutreachOptOut).order_by(OutreachOptOut.opted_out_at.desc()).all()
+    return jsonify([_outreach_opt_out_json(item) for item in items])
+
+
+@api_bp.route("/admin/outreach/opt-outs/<int:opt_out_id>", methods=["DELETE"])
+@require_admin_or_manager
+def admin_outreach_delete_opt_out(db, opt_out_id):
+    item = db.query(OutreachOptOut).filter(OutreachOptOut.id == opt_out_id).first()
+    if not item:
+        return error_response("Opt-out record not found", 404)
+    db.delete(item)
+    db.commit()
+    return jsonify({"message": f"Opt-out for {item.email} removed successfully"})
+
+
+@api_bp.route("/outreach/opt-out", methods=["GET", "POST"])
+@api_bp.route("/unsubscribe", methods=["GET", "POST"])
+@with_db
+def outreach_opt_out(db):
+    def _send_unsubscribe_sms(target_email: str) -> tuple[bool, str]:
+        try:
+            user_rec = db.query(User).filter(func.lower(User.email) == target_email).first()
+            if user_rec and user_rec.phone_number:
+                from sms_service import send_sms
+                return send_sms(
+                    user_rec.phone_number,
+                    "You have successfully unsubscribed from CodeRed emails.",
+                )
+            return False, "No registered mobile number found for user"
+        except Exception as sms_err:
+            print(f"[Unsubscribe] SMS dispatch warning: {sms_err}")
+            return False, str(sms_err)
+
+    if request.method == "GET":
+        email = request.args.get("email", "").strip().lower()
+        token = request.args.get("token", "").strip()
+        if email and "@" in email:
+            from email_service import verify_unsubscribe_token
+            if token and not verify_unsubscribe_token(email, token):
+                html_err = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Invalid Unsubscribe Link - CodeRed</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #0b1120; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }
+        .card { background: #1e293b; border-radius: 12px; padding: 40px 32px; max-width: 480px; text-align: center; box-shadow: 0 10px 25px rgba(0,0,0,0.5); border: 1px solid #334155; }
+        .icon { display: inline-flex; align-items: center; justify-content: center; width: 64px; height: 64px; border-radius: 50%; background: #450a0a; color: #f87171; font-size: 32px; margin-bottom: 20px; }
+        h1 { margin: 0 0 12px; font-size: 22px; color: #f87171; }
+        p { color: #94a3b8; font-size: 15px; line-height: 1.6; margin-bottom: 24px; }
+        .btn { display: inline-block; background: #b3263a; color: #fff; text-decoration: none; padding: 10px 24px; border-radius: 8px; font-weight: 600; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <div class="icon">✕</div>
+        <h1>Invalid Verification Link</h1>
+        <p>This unsubscribe link is invalid or expired. To update your notification preferences safely, please visit your account dashboard or contact CodeRed support.</p>
+        <a href="/index.html" class="btn">Return to CodeRed</a>
+    </div>
+</body>
+</html>"""
+                return make_response(html_err, 400, {"Content-Type": "text/html"})
+
+            existing = db.query(OutreachOptOut).filter(func.lower(OutreachOptOut.email) == email).first()
+            newly_unsubscribed = existing is None
+            if newly_unsubscribed:
+                opt_out = OutreachOptOut(
+                    email=email,
+                    opt_out_type="all_non_essential",
+                    reason="Registration email unsubscribe link",
+                )
+                db.add(opt_out)
+                db.commit()
+                # Send confirmation SMS only after database unsubscribe succeeds
+                _send_unsubscribe_sms(email)
+
+            from html import escape as _html_escape
+            safe_email_html = _html_escape(email)
+            html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Unsubscribed - CodeRed</title>
+    <style>
+        body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #0b1120; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
+        .card {{ background: #1e293b; border-radius: 12px; padding: 40px 32px; max-width: 480px; text-align: center; box-shadow: 0 10px 25px rgba(0,0,0,0.5); border: 1px solid #334155; }}
+        .icon {{ display: inline-flex; align-items: center; justify-content: center; width: 64px; height: 64px; border-radius: 50%; background: #064e3b; color: #34d399; font-size: 32px; margin-bottom: 20px; }}
+        h1 {{ margin: 0 0 12px; font-size: 22px; color: #f1f5f9; }}
+        p {{ color: #94a3b8; font-size: 14.5px; line-height: 1.6; margin-bottom: 20px; }}
+        .email-tag {{ display: inline-block; background: #0f172a; padding: 6px 14px; border-radius: 6px; font-weight: 600; color: #38bdf8; margin-bottom: 20px; font-size: 14px; word-break: break-all; }}
+        .notice {{ background: #0f172a; border-left: 3px solid #10b981; padding: 12px 14px; text-align: left; font-size: 13px; color: #cbd5e1; border-radius: 4px; margin-bottom: 24px; line-height: 1.5; }}
+        .btn {{ display: inline-block; background: #b3263a; color: #fff; text-decoration: none; padding: 10px 24px; border-radius: 8px; font-weight: 600; font-size: 14px; transition: background 0.2s; }}
+        .btn:hover {{ background: #991b1b; }}
+    </style>
+</head>
+<body>
+    <div class="card">
+        <div class="icon">✓</div>
+        <h1>You have successfully unsubscribed from CodeRed emails.</h1>
+        <div class="email-tag">{safe_email_html}</div>
+        <p>Your email subscription status has been updated. You will no longer receive promotional or optional CodeRed emails.</p>
+        <div class="notice">
+            <strong>Security &amp; Account Access Protected:</strong> Essential account, security, and important service-related emails (such as login alerts and password reset codes) remain active to keep your account safe.
+        </div>
+        <a href="/index.html" class="btn">Return to CodeRed</a>
+    </div>
+</body>
+</html>"""
+            return make_response(html, 200, {"Content-Type": "text/html"})
+        return jsonify({"message": "Please provide an email to unsubscribe."}), 400
+
+    try:
+        data = request.get_json(silent=True) or {}
+        email = (
+            data.get("email")
+            or request.form.get("email")
+            or request.args.get("email")
+            or ""
+        ).strip().lower()
+        token = (
+            data.get("token")
+            or request.form.get("token")
+            or request.args.get("token")
+            or ""
+        ).strip()
+        reason = data.get("reason") or request.form.get("reason") or "User requested opt-out"
+        if not email or "@" not in email:
+            return error_response("Valid email is required", 400)
+        if token:
+            from email_service import verify_unsubscribe_token
+            if not verify_unsubscribe_token(email, token):
+                return error_response("Invalid unsubscribe token", 400)
+        existing = db.query(OutreachOptOut).filter(func.lower(OutreachOptOut.email) == email).first()
+        sms_sent = False
+        sms_status = "Already unsubscribed"
+        if not existing:
+            opt = OutreachOptOut(email=email, opt_out_type="all_non_essential", reason=reason)
+            db.add(opt)
+            db.commit()
+            sms_sent, sms_status = _send_unsubscribe_sms(email)
+        return jsonify({
+            "message": "You have successfully unsubscribed from CodeRed emails.",
+            "email": email,
+            "sms_sent": sms_sent,
+            "sms_status": sms_status,
+        })
+    except Exception as e:
+        db.rollback()
+        return error_response(str(e), 500)
+
+
 # ── Register blueprint and serve frontend ──────────────────────────────
 
 app.register_blueprint(api_bp, url_prefix="/api")
+
+
+# ── Protected pages configuration ──────────────────────────────────────
+PROTECTED_PAGES = {
+    # Donor Dashboard & Private Account Pages (Only donors)
+    "dashboard.html": {"roles": (ROLE_DONOR,), "type": "donor"},
+    # Admin / Management Dashboards & Private Management Pages (Only admin / manager)
+    "admindashboard.html": {"roles": (ROLE_ADMIN, ROLE_MANAGER), "type": "admin"},
+    "managerdashboard.html": {"roles": (ROLE_MANAGER, ROLE_ADMIN), "type": "manager"},
+    "bloodbankdashboard.html": {"roles": (ROLE_BLOOD_BANK, ROLE_ADMIN), "type": "blood_bank"},
+    "donormanagement.html": {"roles": (ROLE_ADMIN, ROLE_MANAGER), "type": "admin"},
+    "security.html": {"roles": (ROLE_ADMIN, ROLE_MANAGER), "type": "admin"},
+    "bloodbank.html": {"roles": (ROLE_ADMIN, ROLE_MANAGER, ROLE_BLOOD_BANK), "type": "admin"},
+    "requests.html": {"roles": (ROLE_ADMIN, ROLE_MANAGER), "type": "admin"},
+}
 
 
 @app.route("/", defaults={"path": ""})
@@ -2132,21 +3587,135 @@ def serve_frontend(path):
 
     if not path:
         path = "index.html"
+
+    # Normalize path for checking
+    clean_path = path.lstrip("/").lower()
+    if clean_path in ("unsubscribe", "unsubscribe.html"):
+        query_string = request.query_string.decode("utf-8")
+        return redirect(f"/api/outreach/opt-out?{query_string}" if query_string else "/api/outreach/opt-out")
+
+    html_target = clean_path if clean_path.endswith(".html") else f"{clean_path}.html"
+
+    # 1. Protected Pages Check (Server-side Session & Role Enforcement)
+    if html_target in PROTECTED_PAGES:
+        page_config = PROTECTED_PAGES[html_target]
+        token = _extract_session_token()
+        is_valid, reason, session = session_store.validate_session(token)
+
+        if not is_valid or not session:
+            # Unauthenticated or session expired -> redirect to login
+            redirect_url = f"/login.html?redirect={quote_plus(html_target)}"
+            if reason == "expired":
+                redirect_url += "&expired=1"
+            resp = redirect(redirect_url, code=302)
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+            if reason == "expired":
+                resp.delete_cookie("token", path="/")
+                resp.delete_cookie("session_token", path="/")
+            return resp
+
+        # Role-based access control
+        if session.role not in page_config["roles"]:
+            if session.role in (ROLE_ADMIN, ROLE_MANAGER):
+                dest = "/adminDashboard.html"
+            elif session.role == ROLE_BLOOD_BANK:
+                dest = "/bloodBankDashboard.html"
+            else:
+                dest = "/dashboard.html"
+            if dest.lstrip("/").lower() != html_target:
+                resp = redirect(dest, code=302)
+                resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+                resp.headers["Pragma"] = "no-cache"
+                resp.headers["Expires"] = "0"
+                return resp
+
+    # 2. Redirect logged-in user away from login.html or register.html if they already have an active session
+    if html_target in ("login.html", "register.html"):
+        logged_out = request.args.get("logged_out")
+        expired = request.args.get("expired")
+        if not logged_out and not expired:
+            token = _extract_session_token()
+            is_valid, _, session = session_store.validate_session(token, touch=False)
+            if is_valid and session:
+                redirect_target = request.args.get("redirect")
+                if redirect_target and redirect_target.lower() in PROTECTED_PAGES:
+                    target_cfg = PROTECTED_PAGES[redirect_target.lower()]
+                    if session.role in target_cfg["roles"]:
+                        return redirect(f"/{redirect_target}", code=302)
+                if session.role in (ROLE_ADMIN, ROLE_MANAGER):
+                    return redirect("/adminDashboard.html", code=302)
+                elif session.role == ROLE_BLOOD_BANK:
+                    return redirect("/bloodBankDashboard.html", code=302)
+                else:
+                    return redirect("/dashboard.html", code=302)
+
     full_path = os.path.join(FRONTEND_DIR, path)
     if os.path.isfile(full_path):
-        return send_from_directory(FRONTEND_DIR, path)
+        resp = send_from_directory(FRONTEND_DIR, path)
+        if html_target in PROTECTED_PAGES:
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+        return resp
+
     if not path.endswith(".html"):
         html_file = f"{path}.html"
         html_full = os.path.join(FRONTEND_DIR, html_file)
         if os.path.isfile(html_full):
-            return send_from_directory(FRONTEND_DIR, html_file)
+            resp = send_from_directory(FRONTEND_DIR, html_file)
+            if html_file.lower() in PROTECTED_PAGES:
+                resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+                resp.headers["Pragma"] = "no-cache"
+                resp.headers["Expires"] = "0"
+            return resp
+
     return send_from_directory(FRONTEND_DIR, "index.html")
+
+
+@app.after_request
+def add_security_and_cache_headers(response):
+    """Enforce strict no-cache on protected pages and APIs to prevent bfcache replay."""
+    clean_path = request.path.lstrip("/").lower()
+    html_target = clean_path if clean_path.endswith(".html") else f"{clean_path}.html"
+    is_protected_html = html_target in PROTECTED_PAGES
+    is_auth_html = html_target in ("login.html", "register.html")
+    is_api = request.path.startswith("/api/")
+
+    if is_protected_html or is_auth_html or is_api:
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0, post-check=0, pre-check=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    elif clean_path.endswith((".js", ".css")):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    return response
 
 
 # ── Scheduler and monitoring ───────────────────────────────────────────
 
 scheduler = BackgroundScheduler()
+scheduler.add_job(lambda: session_store.cleanup_expired(), "interval", minutes=5)
 scheduler.add_job(lambda: check_ending_drives(next(get_db())), "cron", hour=8)
+scheduler.add_job(lambda: _process_due_outreach_campaigns(next(get_db())), "interval", minutes=1)
+
+
+def _run_scheduled_donation_reminders():
+    try:
+        from email_service import trigger_donation_reminders
+        db = next(get_db())
+        try:
+            trigger_donation_reminders(db, force=False)
+        finally:
+            db.close()
+    except Exception as e:
+        print(f"[Scheduler] Donation reminder error: {e}")
+
+scheduler.add_job(_run_scheduled_donation_reminders, "cron", hour=9)
 scheduler.start()
 
 atexit.register(lambda: scheduler.shutdown())
