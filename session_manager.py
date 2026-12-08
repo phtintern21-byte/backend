@@ -111,6 +111,7 @@ class SessionStore:
         self.max_lifetime = max_lifetime
         self._lock = threading.RLock()
         self._sessions: Dict[str, UserSession] = {}
+        self._last_mtime: float = 0.0
 
         if filepath is None:
             backend_dir = os.path.dirname(os.path.abspath(__file__))
@@ -122,8 +123,10 @@ class SessionStore:
         with self._lock:
             if not os.path.exists(self.filepath):
                 self._sessions = {}
+                self._last_mtime = 0.0
                 return
             try:
+                self._last_mtime = os.path.getmtime(self.filepath)
                 with open(self.filepath, "r", encoding="utf-8") as f:
                     raw = json.load(f)
                 loaded = {}
@@ -139,6 +142,16 @@ class SessionStore:
                 print(f"[SessionStore] Notice: fresh session file initialized ({e})")
                 self._sessions = {}
 
+    def _reload_if_changed_locked(self):
+        if not os.path.exists(self.filepath):
+            return
+        try:
+            mtime = os.path.getmtime(self.filepath)
+            if mtime > self._last_mtime:
+                self._load_from_disk()
+        except Exception:
+            pass
+
     def _save_to_disk_locked(self):
         try:
             raw = {sid: sess.to_dict() for sid, sess in self._sessions.items()}
@@ -153,6 +166,7 @@ class SessionStore:
                     os.rename(temp_path, self.filepath)
             else:
                 os.rename(temp_path, self.filepath)
+            self._last_mtime = os.path.getmtime(self.filepath)
         except Exception as e:
             print(f"[SessionStore] Warning: failed to persist sessions: {e}")
 
@@ -186,6 +200,9 @@ class SessionStore:
         with self._lock:
             sess = self._sessions.get(token)
             if not sess:
+                self._reload_if_changed_locked()
+                sess = self._sessions.get(token)
+            if not sess:
                 return None
             if sess.is_expired(self.idle_timeout, self.max_lifetime):
                 del self._sessions[token]
@@ -205,6 +222,9 @@ class SessionStore:
             return False, "missing", None
         with self._lock:
             sess = self._sessions.get(token)
+            if not sess:
+                self._reload_if_changed_locked()
+                sess = self._sessions.get(token)
             if not sess:
                 return False, "not_found", None
             if sess.is_expired(self.idle_timeout, self.max_lifetime):

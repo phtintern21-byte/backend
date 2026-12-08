@@ -873,7 +873,8 @@ def login(db, data):
     body["session_token"] = new_token
     body["session_expires_in"] = session_store.idle_timeout
     resp = make_response(jsonify(body))
-    cookie_secure = request.is_secure
+    forwarded_proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    cookie_secure = request.is_secure or forwarded_proto == "https"
     resp.set_cookie(
         "token",
         new_token,
@@ -1066,6 +1067,38 @@ def reset_password(db, data):
         print(f"[ResetPassword] Confirmation email notice: {e}")
 
     return jsonify({"message": "Password has been successfully reset! You can now log in."})
+
+
+@api_bp.route("/session", methods=["GET"])
+@with_db
+def get_session_status(db):
+    """Non-erroring session check for public pages so logged-out visitors don't trigger 401 console errors."""
+    token = _extract_session_token()
+    is_valid, reason, session = session_store.validate_session(token, touch=False)
+    if not is_valid or not session:
+        resp = make_response(jsonify({"authenticated": False, "user": None}))
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        if reason == "expired":
+            resp.delete_cookie("token", path="/")
+            resp.delete_cookie("session_token", path="/")
+        return resp
+
+    user = db.query(User).filter(User.id == session.user_id).first()
+    if not user:
+        session_store.destroy_session(token)
+        resp = make_response(jsonify({"authenticated": False, "user": None}))
+        resp.delete_cookie("token", path="/")
+        resp.delete_cookie("session_token", path="/")
+        return resp
+
+    user_data = _serialize_user(user)
+    user_data["authenticated"] = True
+    user_data["session_expires_in"] = session_store.idle_timeout
+    resp = make_response(jsonify({"authenticated": True, "user": user_data}))
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
 
 
 @api_bp.route("/me", methods=["GET"])
@@ -3576,6 +3609,14 @@ PROTECTED_PAGES = {
     "bloodbank.html": {"roles": (ROLE_ADMIN, ROLE_MANAGER, ROLE_BLOOD_BANK), "type": "admin"},
     "requests.html": {"roles": (ROLE_ADMIN, ROLE_MANAGER), "type": "admin"},
 }
+
+
+@app.route("/favicon.ico")
+def serve_favicon():
+    favicon_path = os.path.join(FRONTEND_DIR, "images", "favicon.ico")
+    if os.path.isfile(favicon_path):
+        return send_from_directory(os.path.join(FRONTEND_DIR, "images"), "favicon.ico", mimetype="image/x-icon")
+    return ("", 204)
 
 
 @app.route("/", defaults={"path": ""})
