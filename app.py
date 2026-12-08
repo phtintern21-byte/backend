@@ -67,6 +67,7 @@ FRONTEND_DIR = next(
 )
 
 app = Flask(__name__, static_folder=None)
+app.url_map.strict_slashes = False
 api_bp = Blueprint("api", __name__)
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
