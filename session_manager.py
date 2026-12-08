@@ -190,6 +190,7 @@ class SessionStore:
             data=data or {},
         )
         with self._lock:
+            self._reload_if_changed_locked()
             self._sessions[token] = sess
             self._save_to_disk_locked()
         return sess
@@ -240,6 +241,7 @@ class SessionStore:
         if not token:
             return False
         with self._lock:
+            self._reload_if_changed_locked()
             if token in self._sessions:
                 del self._sessions[token]
                 self._save_to_disk_locked()
@@ -253,6 +255,7 @@ class SessionStore:
         except (ValueError, TypeError):
             return 0
         with self._lock:
+            self._reload_if_changed_locked()
             to_delete = [
                 sid for sid, sess in self._sessions.items()
                 if sess.user_id == uid
@@ -265,6 +268,7 @@ class SessionStore:
 
     def cleanup_expired(self) -> int:
         with self._lock:
+            self._reload_if_changed_locked()
             expired_keys = [
                 sid
                 for sid, sess in self._sessions.items()
@@ -288,6 +292,7 @@ class SessionStore:
 
     def __setitem__(self, token: str, user_id: int):
         with self._lock:
+            self._reload_if_changed_locked()
             sess = self._sessions.get(token)
             if sess:
                 sess.user_id = user_id
@@ -319,6 +324,7 @@ class SessionStore:
 
     def pop(self, token: str, default=None):
         with self._lock:
+            self._reload_if_changed_locked()
             sess = self._sessions.pop(token, None)
             if sess:
                 self._save_to_disk_locked()

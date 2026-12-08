@@ -77,6 +77,20 @@ from session_manager import session_store, SessionStore
 TokentoID = session_store
 TokenStorage = session_store
 
+def _is_https_request():
+    """Detect HTTPS both directly and behind reverse proxies (cPanel/Nginx/Cloudflare)."""
+    if request.is_secure or (request.scheme or "").lower() == "https":
+        return True
+    forwarded_proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    if forwarded_proto == "https":
+        return True
+    if request.headers.get("X-Forwarded-Ssl", "").strip().lower() == "on":
+        return True
+    if request.headers.get("X-Url-Scheme", "").strip().lower() == "https":
+        return True
+    return False
+
+
 def _extract_session_token():
     """Extract session token from cookies or Authorization header."""
     for key in ("token", "session_token"):
@@ -101,7 +115,10 @@ def _session_unauthorized_response(reason="missing"):
     resp.headers["Pragma"] = "no-cache"
     resp.headers["Expires"] = "0"
     if is_expired:
+        cookie_secure = _is_https_request()
+        resp.delete_cookie("token", path="/", httponly=True, samesite="Lax", secure=cookie_secure)
         resp.delete_cookie("token", path="/")
+        resp.delete_cookie("session_token", path="/", httponly=True, samesite="Lax", secure=cookie_secure)
         resp.delete_cookie("session_token", path="/")
     return resp
 
@@ -873,8 +890,7 @@ def login(db, data):
     body["session_token"] = new_token
     body["session_expires_in"] = session_store.idle_timeout
     resp = make_response(jsonify(body))
-    forwarded_proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
-    cookie_secure = request.is_secure or forwarded_proto == "https"
+    cookie_secure = _is_https_request()
     resp.set_cookie(
         "token",
         new_token,
@@ -1222,7 +1238,7 @@ def logout(db=None):
     resp.headers["Expires"] = "0"
     resp.headers["Clear-Site-Data"] = '"cache"'
 
-    cookie_secure = request.is_secure
+    cookie_secure = _is_https_request()
     # Multi-scope cookie deletion matching set_cookie attributes
     resp.delete_cookie("token", path="/", httponly=True, samesite="Lax", secure=cookie_secure)
     resp.delete_cookie("token", path="/")
