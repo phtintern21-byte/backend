@@ -1069,38 +1069,6 @@ def reset_password(db, data):
     return jsonify({"message": "Password has been successfully reset! You can now log in."})
 
 
-@api_bp.route("/session", methods=["GET"])
-@with_db
-def get_session_status(db):
-    """Non-erroring session check for public pages so logged-out visitors don't trigger 401 console errors."""
-    token = _extract_session_token()
-    is_valid, reason, session = session_store.validate_session(token, touch=False)
-    if not is_valid or not session:
-        resp = make_response(jsonify({"authenticated": False, "user": None}))
-        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        if reason == "expired":
-            resp.delete_cookie("token", path="/")
-            resp.delete_cookie("session_token", path="/")
-        return resp
-
-    user = db.query(User).filter(User.id == session.user_id).first()
-    if not user:
-        session_store.destroy_session(token)
-        resp = make_response(jsonify({"authenticated": False, "user": None}))
-        resp.delete_cookie("token", path="/")
-        resp.delete_cookie("session_token", path="/")
-        return resp
-
-    user_data = _serialize_user(user)
-    user_data["authenticated"] = True
-    user_data["session_expires_in"] = session_store.idle_timeout
-    resp = make_response(jsonify({"authenticated": True, "user": user_data}))
-    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    resp.headers["Pragma"] = "no-cache"
-    resp.headers["Expires"] = "0"
-    return resp
-
-
 @api_bp.route("/me", methods=["GET"])
 @with_db
 def get_me(db):
