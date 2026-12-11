@@ -3771,6 +3771,13 @@ class _PassengerApiPrefixMiddleware:
             environ["PATH_INFO"] = "/api" + (path_info if path_info.startswith("/") else "/" + path_info)
         elif request_uri == "/api" and path_info in ("", "/"):
             environ["PATH_INFO"] = "/api"
+        elif not path_info.startswith("/api") and (
+            any(k.startswith("PASSENGER_") for k in os.environ)
+            or "passenger" in environ.get("SERVER_SOFTWARE", "").lower()
+        ):
+            clean = path_info.lstrip("/").lower()
+            if clean and clean not in ("logout", "unsubscribe", "favicon.ico") and "." not in clean.rsplit("/", 1)[-1]:
+                environ["PATH_INFO"] = "/api/" + path_info.lstrip("/")
 
         return self.wsgi_app(environ, start_response)
 
