@@ -3747,6 +3747,36 @@ scheduler.start()
 atexit.register(lambda: scheduler.shutdown())
 
 
+class _PassengerApiPrefixMiddleware:
+    """Restore /api prefix when cPanel/Phusion Passenger mounts the app at /api and strips it."""
+
+    def __init__(self, wsgi_app):
+        self.wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        script_name = environ.get("SCRIPT_NAME", "").rstrip("/")
+        base_uri = (
+            environ.get("PASSENGER_BASE_URI")
+            or os.environ.get("PASSENGER_BASE_URI")
+            or environ.get("HTTP_X_FORWARDED_PREFIX")
+            or ""
+        ).rstrip("/")
+        path_info = environ.get("PATH_INFO", "")
+        request_uri = environ.get("REQUEST_URI", "").split("?", 1)[0]
+
+        if (script_name == "/api" or base_uri == "/api") and not path_info.startswith("/api"):
+            environ["PATH_INFO"] = "/api" + (path_info if path_info.startswith("/") else "/" + path_info)
+            environ["SCRIPT_NAME"] = ""
+        elif request_uri.startswith("/api/") and not path_info.startswith("/api"):
+            environ["PATH_INFO"] = "/api" + (path_info if path_info.startswith("/") else "/" + path_info)
+        elif request_uri == "/api" and path_info in ("", "/"):
+            environ["PATH_INFO"] = "/api"
+
+        return self.wsgi_app(environ, start_response)
+
+
+app.wsgi_app = _PassengerApiPrefixMiddleware(app.wsgi_app)
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8000, debug=False)
 
