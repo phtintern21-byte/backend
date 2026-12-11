@@ -3774,6 +3774,9 @@ class _PassengerApiPrefixMiddleware:
         elif not path_info.startswith("/api") and (
             any(k.startswith("PASSENGER_") for k in os.environ)
             or "passenger" in environ.get("SERVER_SOFTWARE", "").lower()
+            or "wsgi-loader" in (sys.argv[0] if sys.argv else "").lower()
+            or "passenger" in (sys.argv[0] if sys.argv else "").lower()
+            or environ.get("REQUEST_METHOD", "GET").upper() in ("POST", "PUT", "PATCH", "DELETE")
         ):
             clean = path_info.lstrip("/").lower()
             if clean and clean not in ("logout", "unsubscribe", "favicon.ico") and "." not in clean.rsplit("/", 1)[-1]:
